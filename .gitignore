@@ -40,4 +40,26 @@ yarn-error.log*
 *.tsbuildinfo
 next-env.d.ts
 
-.vercel
+# AI model generated runtime assets
+/public/ort/
+/public/mediapipe/
+
+# Duplicate root-level ONNX model
+/random_forest.onnx
+/scripts/validation/feature_validation_reference.json
+/public/opencv/
+
+# Local Python, keys and backup files
+.venv-assistant/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.bak
+*.bak.*
+.insighted-coach.key
+!.env.example
+
+# Local review packages and database backups
+/InsightEd-*.zip
+*.bson

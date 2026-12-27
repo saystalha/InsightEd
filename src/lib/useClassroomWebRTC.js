@@ -39,6 +39,9 @@ export function useClassroomWebRTC({
   videoDeviceId = '',
   initialMuted = false,
   initialCamOff = false,
+  privateStudentCamera = false,
+  isHost = false,
+  hostPeerId = '',
   onChatMessage,
   onPeerJoin,
   onKnock,
@@ -52,7 +55,11 @@ export function useClassroomWebRTC({
   const [peers, setPeers] = useState({});
 
   const [muted, setMuted] = useState(Boolean(initialMuted));
-  const [camOff, setCamOff] = useState(Boolean(initialCamOff));
+  // For students, camOff describes sharing, not physical camera capture.
+  const [camOff, setCamOff] = useState(privateStudentCamera || Boolean(initialCamOff));
+  const [cameraActive, setCameraActive] = useState(false);
+  const [cameraRequest, setCameraRequest] = useState(null);
+  const [cameraShareTarget, setCameraShareTarget] = useState(null);
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [handRaised, setHandRaised] = useState(false);
 
@@ -115,22 +122,50 @@ export function useClassroomWebRTC({
   const screenIceQueueRef = useRef({});
 
   const localStreamRef = useRef(null);
+  const mediaStateRef = useRef({ muted: Boolean(initialMuted), camOff: privateStudentCamera || Boolean(initialCamOff) });
+  const mediaMountedRef = useRef(false);
+  // Each peer receives its own disabled video clone until explicitly approved.
+  const privateVideoTracksRef = useRef({});
+  const stopPrivateSharing = useCallback(() => {
+    Object.values(privateVideoTracksRef.current).forEach((track) => {
+      track.enabled = false;
+    });
+    setCameraShareTarget(null);
+    setCamOff(true);
+    mediaStateRef.current.camOff = true;
+  }, []);
+  const watchCameraTrack = useCallback((track) => {
+    if (!track) return;
+    track.addEventListener('ended', () => {
+      if (!localStreamRef.current?.getVideoTracks().includes(track)) return;
+      setCameraActive(false);
+      if (privateStudentCamera) {
+        stopPrivateSharing();
+        localStreamRef.current?.getAudioTracks().forEach((audio) => audio.stop());
+        setCameraRequest(null);
+        callbacksRef.current.onMediaError?.('Camera access ended. Please return to the lobby.');
+      }
+    }, { once: true });
+  }, [privateStudentCamera, stopPrivateSharing]);
   const localScreenStreamRef = useRef(null);
   const localScreenShareIdRef = useRef(null);
   const lastSignalTimeRef = useRef(0);
   const processedSignalIdsRef = useRef(new Set());
   const joinSentRef = useRef(false);
-  const mediaStateRef = useRef({ muted: Boolean(initialMuted), camOff: Boolean(initialCamOff) });
   const peerStatusRef = useRef({
     muted: Boolean(initialMuted),
-    camOff: Boolean(initialCamOff),
+    camOff: privateStudentCamera || Boolean(initialCamOff),
     handRaised,
     isSpeaking,
   });
 
   useEffect(() => {
-    peerStatusRef.current = { muted, camOff, handRaised, isSpeaking };
-  }, [muted, camOff, handRaised, isSpeaking]);
+    peerStatusRef.current = {
+      muted, camOff, handRaised, isSpeaking,
+      privateCamera: privateStudentCamera,
+      cameraSharedWith: cameraShareTarget,
+    };
+  }, [muted, camOff, handRaised, isSpeaking, privateStudentCamera, cameraShareTarget]);
 
   // ─── Send signal via POST ───
   const sendSignal = useCallback(
@@ -174,7 +209,19 @@ export function useClassroomWebRTC({
       if (localStreamRef.current) {
         localStreamRef.current.getTracks().forEach((track) => {
           try {
-            pc.addTrack(track, localStreamRef.current);
+            if (privateStudentCamera && track.kind === 'video') {
+              const outgoing = track.clone();
+              outgoing.enabled = false; // black frames only, no real footage
+              try {
+                pc.addTrack(outgoing, localStreamRef.current);
+                privateVideoTracksRef.current[peerId] = outgoing;
+              } catch (error) {
+                outgoing.stop();
+                throw error;
+              }
+            } else {
+              pc.addTrack(track, localStreamRef.current);
+            }
           } catch (e) {
             console.warn('Failed to add track to PC:', e);
           }
@@ -245,7 +292,7 @@ export function useClassroomWebRTC({
 
       return pc;
     },
-    [sendSignal]
+    [sendSignal, privateStudentCamera]
   );
 
   const createScreenOffer = useCallback(
@@ -298,6 +345,7 @@ export function useClassroomWebRTC({
   // ─── Initialize local media (camera & microphone) ───
   useEffect(() => {
     let active = true;
+    mediaMountedRef.current = true;
 
     async function setupLocalMedia() {
       const videoConstraints = videoDeviceId
@@ -305,10 +353,30 @@ export function useClassroomWebRTC({
         : { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: 'user' };
 
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({
-          video: videoConstraints,
-          audio: getCleanVoiceConstraints(audioDeviceId),
-        });
+        let stream;
+        if (privateStudentCamera) {
+          // Mandatory local video, optional microphone.
+          stream = await navigator.mediaDevices.getUserMedia({ video: videoConstraints, audio: false });
+          if (!active) {
+            stream.getTracks().forEach((t) => t.stop());
+            return;
+          }
+          localStreamRef.current = stream;
+          try {
+            const audio = await navigator.mediaDevices.getUserMedia({
+              audio: getCleanVoiceConstraints(audioDeviceId), video: false,
+            });
+            if (!active) audio.getTracks().forEach((t) => t.stop());
+            else audio.getAudioTracks().forEach((t) => stream.addTrack(t));
+          } catch {
+            if (active) callbacksRef.current.onMediaError?.('Microphone unavailable. Private camera stays active.');
+          }
+        } else {
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: videoConstraints,
+            audio: getCleanVoiceConstraints(audioDeviceId),
+          });
+        }
 
         if (!active) {
           stream.getTracks().forEach((t) => t.stop());
@@ -320,11 +388,20 @@ export function useClassroomWebRTC({
           track.enabled = !mediaStateRef.current.muted;
         });
         stream.getVideoTracks().forEach((track) => {
-          track.enabled = !mediaStateRef.current.camOff;
+          track.enabled = privateStudentCamera || !mediaStateRef.current.camOff;
+          watchCameraTrack(track);
         });
+        setCameraActive(stream.getVideoTracks().some((track) => track.readyState === 'live'));
         setLocalStream(stream);
       } catch (err) {
         console.warn('Webcam/mic access error (or denied):', err);
+        if (privateStudentCamera) {
+          if (active) {
+            setCameraActive(false);
+            callbacksRef.current.onMediaError?.('Camera permission is required to enter this classroom.');
+          }
+          return; // no audio-only bypass for students
+        }
         try {
           const audioStream = await navigator.mediaDevices.getUserMedia({
             audio: getCleanVoiceConstraints(audioDeviceId),
@@ -362,6 +439,12 @@ export function useClassroomWebRTC({
 
     return () => {
       active = false;
+      mediaMountedRef.current = false;
+      Object.values(privateVideoTracksRef.current).forEach((track) => {
+        track.enabled = false;
+        track.stop();
+      });
+      privateVideoTracksRef.current = {};
       if (localStreamRef.current) {
         localStreamRef.current.getTracks().forEach((t) => t.stop());
         localStreamRef.current = null;
@@ -409,8 +492,18 @@ export function useClassroomWebRTC({
       });
       const newTrack = newVideoStream.getVideoTracks()[0];
       if (!newTrack) return;
+      if (!mediaMountedRef.current || !localStreamRef.current) {
+        newTrack.stop();
+        return;
+      }
 
-      newTrack.enabled = !mediaStateRef.current.camOff;
+      newTrack.enabled = privateStudentCamera || !mediaStateRef.current.camOff;
+
+      // A camera device change revokes the previous sharing approval.
+      if (privateStudentCamera) {
+        stopPrivateSharing();
+        setCameraRequest(null);
+      }
 
       if (localStreamRef.current) {
         localStreamRef.current.getVideoTracks().forEach((t) => {
@@ -421,16 +514,35 @@ export function useClassroomWebRTC({
         setLocalStream(new MediaStream(localStreamRef.current.getTracks()));
       }
 
-      for (const pc of Object.values(pcsRef.current)) {
+      watchCameraTrack(newTrack);
+      setCameraActive(newTrack.readyState === 'live');
+      for (const [peerId, pc] of Object.entries(pcsRef.current)) {
         const sender = pc.getSenders().find((s) => s.track?.kind === 'video');
-        if (sender) {
+        if (sender && privateStudentCamera) {
+          const oldTrack = privateVideoTracksRef.current[peerId];
+          const outgoing = newTrack.clone();
+          outgoing.enabled = false;
+          try {
+            await sender.replaceTrack(outgoing);
+            if (!mediaMountedRef.current || pcsRef.current[peerId] !== pc) {
+              outgoing.stop();
+              continue;
+            }
+            privateVideoTracksRef.current[peerId] = outgoing;
+          } catch (err) {
+            outgoing.stop();
+            console.warn('Private video replacement failed:', err);
+          } finally {
+            oldTrack?.stop();
+          }
+        } else if (sender) {
           await sender.replaceTrack(newTrack);
         }
       }
     } catch (err) {
       callbacksRef.current.onMediaError?.('Could not switch camera device.');
     }
-  }, []);
+  }, [privateStudentCamera, stopPrivateSharing, watchCameraTrack]);
 
   // ─── Speech volume indicator ───
   useEffect(() => {
@@ -601,7 +713,34 @@ export function useClassroomWebRTC({
         break;
       }
 
+      case 'camera-request': {
+        // Client-side check only: existing signaling API does not authenticate
+        // arbitrary sender fields. Sharing still requires explicit consent.
+        if (
+          privateStudentCamera && hostPeerId &&
+          String(from) === String(hostPeerId) &&
+          String(sig.to) === String(myId) &&
+          senderRole === 'teacher' &&
+          pcsRef.current[from] && cameraShareTarget !== from
+        ) {
+          setCameraRequest({ peerId: from, name: senderName || 'Meeting host' });
+        }
+        break;
+      }
+
+      case 'camera-response': {
+        if (isHost && String(sig.to) === String(myId)) {
+          callbacksRef.current.onMediaError?.(
+            `${senderName || 'Student'} ${data?.accepted ? 'accepted' : 'declined'} the video request.`
+          );
+        }
+        break;
+      }
+
       case 'peer-status': {
+        const status = data?.privateCamera
+          ? { ...data, camOff: String(data.cameraSharedWith || '') !== String(myId) }
+          : data;
         setPeers((prev) => {
           if (!prev[from]) {
             return {
@@ -610,7 +749,7 @@ export function useClassroomWebRTC({
                 id: from,
                 name: senderName || 'Participant',
                 role: senderRole || 'student',
-                ...data,
+                ...status,
               },
             };
           }
@@ -618,7 +757,7 @@ export function useClassroomWebRTC({
             ...prev,
             [from]: {
               ...prev[from],
-              ...data,
+              ...status,
             },
           };
         });
@@ -795,6 +934,14 @@ export function useClassroomWebRTC({
         if (peersRef.current[from]) {
           callbacksRef.current.onPeerLeave?.({ id: from, name: senderName });
         }
+        const outgoing = privateVideoTracksRef.current[from];
+        if (outgoing) {
+          outgoing.enabled = false;
+          outgoing.stop();
+          delete privateVideoTracksRef.current[from];
+        }
+        if (cameraShareTarget === from) stopPrivateSharing();
+        if (cameraRequest?.peerId === from) setCameraRequest(null);
         if (pcsRef.current[from]) {
           pcsRef.current[from].close();
           delete pcsRef.current[from];
@@ -843,9 +990,11 @@ export function useClassroomWebRTC({
     handleSignalRef.current = handleSignal;
   });
 
+  const canConnect = localMediaReady && (!privateStudentCamera || cameraActive);
+
   // ─── Connect to signaling channel ───
   useEffect(() => {
-    if (!sessionId || !myId || !localMediaReady) return;
+    if (!sessionId || !myId || !canConnect) return;
 
     let isSubscribed = true;
     let pollTimer = null;
@@ -916,6 +1065,11 @@ export function useClassroomWebRTC({
         } catch (e) {}
       });
       pcsRef.current = {};
+      Object.values(privateVideoTracksRef.current).forEach((track) => {
+        track.enabled = false;
+        track.stop();
+      });
+      privateVideoTracksRef.current = {};
       Object.values(screenSendPcsRef.current).forEach((pc) => {
         try {
           pc.close();
@@ -935,7 +1089,7 @@ export function useClassroomWebRTC({
         localScreenShareIdRef.current = null;
       }
     };
-  }, [sessionId, myId, localMediaReady, sendSignal]);
+  }, [sessionId, myId, canConnect, sendSignal]);
 
   // ─── Broadcast status changes ───
   useEffect(() => {
@@ -945,8 +1099,10 @@ export function useClassroomWebRTC({
       camOff,
       handRaised,
       isSpeaking,
+      privateCamera: privateStudentCamera,
+      cameraSharedWith: cameraShareTarget,
     });
-  }, [isSpeaking, muted, camOff, handRaised, sendSignal]);
+  }, [isSpeaking, muted, camOff, handRaised, sendSignal, privateStudentCamera, cameraShareTarget]);
 
   // ─── Toggle microphone ───
   const toggleMic = useCallback(() => {
@@ -960,13 +1116,43 @@ export function useClassroomWebRTC({
 
   // ─── Toggle camera ───
   const toggleCam = useCallback(() => {
+    if (privateStudentCamera) {
+      if (!mediaStateRef.current.camOff) {
+        stopPrivateSharing();
+      } else {
+        callbacksRef.current.onMediaError?.('Your camera is private. Accept a host video request to share.');
+      }
+      return;
+    }
     const next = !mediaStateRef.current.camOff;
     mediaStateRef.current.camOff = next;
     setCamOff(next);
     localStreamRef.current?.getVideoTracks().forEach((track) => {
       track.enabled = !next;
     });
-  }, []);
+  }, [privateStudentCamera, stopPrivateSharing]);
+
+  const requestCamera = useCallback((peerId) => {
+    if (!isHost || peersRef.current[peerId]?.role !== 'student') return;
+    sendSignal('camera-request', {}, peerId);
+  }, [isHost, sendSignal]);
+
+  const answerCameraRequest = useCallback((accepted) => {
+    const target = cameraRequest?.peerId;
+    setCameraRequest(null);
+    if (!privateStudentCamera || !target || String(target) !== String(hostPeerId)) return;
+    const track = privateVideoTracksRef.current[target];
+    const canShare = accepted && cameraActive && track?.readyState === 'live' &&
+      Boolean(pcsRef.current[target]);
+    if (canShare) {
+      stopPrivateSharing();
+      track.enabled = true;
+      setCameraShareTarget(target);
+      mediaStateRef.current.camOff = false;
+      setCamOff(false);
+    }
+    sendSignal('camera-response', { accepted: Boolean(canShare) }, target);
+  }, [cameraRequest, privateStudentCamera, hostPeerId, cameraActive, stopPrivateSharing, sendSignal]);
 
   // ─── Toggle hand raise ───
   const toggleHandRaise = useCallback(() => {
@@ -1083,6 +1269,12 @@ export function useClassroomWebRTC({
     myName,
     myRole,
     localStream,
+    localMediaReady,
+    cameraActive,
+    cameraRequest,
+    requestCamera,
+    answerCameraRequest,
+    stopPrivateSharing,
     remoteStreams,
     peers,
     muted,

@@ -1,4 +1,5 @@
 import './globals.css';
+import SessionGuard from '@/components/SessionGuard';
 
 export const metadata = {
   title: 'InsightEd — Real-Time Engagement Analysis for Virtual Classrooms',
@@ -15,7 +16,7 @@ export const metadata = {
 export default function RootLayout({ children }) {
   return (
     <html lang="en" data-scroll-behavior="smooth" suppressHydrationWarning>
-      <body>{children}</body>
+      <body><SessionGuard />{children}</body>
     </html>
   );
 }

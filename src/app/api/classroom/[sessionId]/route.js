@@ -1,3 +1,5 @@
+import { changePresence } from '@/lib/classroom/presence';
+import { closeHostedMeeting, hostSummary, registerStudent } from '@/lib/classroom/aggregateClassroomActivity';
 import { NextResponse } from 'next/server';
 import connectDB from '@/lib/db';
 import User from '@/models/User';
@@ -25,13 +27,14 @@ async function resolveUser() {
  * Verifies whether the current caller is the creator/owner of the meeting
  */
 function isSessionCreator(meeting, user, userName) {
+  if(user?.role!=='teacher')return false;
   if (meeting.teacherId && user?._id) {
     return String(meeting.teacherId) === String(user._id);
   }
   if (meeting.teacherName && userName) {
     return (
       meeting.teacherName.trim().toLowerCase() === userName.trim().toLowerCase() &&
-      (user?.role === 'teacher' || user?.role === 'admin')
+      user?.role === 'teacher'
     );
   }
   return false;
@@ -46,7 +49,9 @@ export async function GET(request, { params }) {
     const uppercaseCode = sessionId.toUpperCase();
 
     await connectDB();
-    const meeting = await Meeting.findOne({ code: uppercaseCode });
+    const meeting = await Meeting.findOne({
+      code: uppercaseCode,
+    }).lean();
 
     if (!meeting) {
       return NextResponse.json(
@@ -65,7 +70,7 @@ export async function GET(request, { params }) {
     // Prune stale participants (inactive for more than 25 seconds)
     const now = Date.now();
     const staleLimit = 25000;
-    const originalCount = meeting.participants.length;
+
 
     const seenKeys = new Set();
     const uniqueParticipants = [];
@@ -85,35 +90,14 @@ export async function GET(request, { params }) {
       (p) => now - new Date(p.lastSeen).getTime() < staleLimit
     );
 
-    let waitingRoomChanged = false;
-
-    // Prune stale waiting room entries (> 90s inactive)
-    if (meeting.waitingRoom && meeting.waitingRoom.length > 0) {
-      const activeWaitingRoom = meeting.waitingRoom.filter(
-        (w) => w.status === 'admitted' || (now - new Date(w.lastSeen || w.requestedAt).getTime() < 90000)
-      );
-      if (activeWaitingRoom.length !== meeting.waitingRoom.length) {
-        meeting.waitingRoom = activeWaitingRoom;
-        waitingRoomChanged = true;
-      }
-    }
-
-    if (meeting.participants.length !== originalCount || waitingRoomChanged) {
-      await meeting.save();
-    }
-
-    // Recalculate aggregate focus metrics from active students
-    const activeStudents = meeting.participants.filter((p) => p.role === 'student');
-    if (activeStudents.length > 0) {
-      const avgScore =
-        activeStudents.reduce((sum, s) => sum + (s.score || 75), 0) / activeStudents.length;
-      meeting.cfi = Math.round(avgScore);
-      meeting.attention = avgScore / 100;
-      meeting.confusion = Math.max(0.05, Math.min(0.8, 0.95 - avgScore / 100));
-      meeting.energy = Math.max(0.2, Math.min(1.0, (avgScore / 100) * 1.1));
-      await meeting.save();
-    }
-
+    // Filter stale entries without rewriting the meeting document.
+    meeting.waitingRoom = (meeting.waitingRoom || []).filter(
+      w =>
+        w.status === 'admitted' ||
+        now - new Date(
+          w.lastSeen || w.requestedAt
+        ).getTime() < 90000
+    );
     return NextResponse.json({
       success: true,
       meeting,
@@ -142,10 +126,10 @@ export async function POST(request, { params }) {
       try {
         const raw = await request.text();
         if (raw) body = JSON.parse(raw);
-      } catch (err2) {}
+      } catch (err2) { }
     }
 
-    const { action, guestName, guestRole } = body;
+    const { action, guestName } = body;
 
     await connectDB();
     const meeting = await Meeting.findOne({ code: uppercaseCode, active: true });
@@ -167,20 +151,20 @@ export async function POST(request, { params }) {
     const userInitials = user
       ? `${user.firstName[0]}${user.lastName[0]}`.toUpperCase()
       : userName
-          .split(' ')
-          .map((w) => w[0])
-          .join('')
-          .toUpperCase()
-          .slice(0, 2) || 'ST';
+        .split(' ')
+        .map((w) => w[0])
+        .join('')
+        .toUpperCase()
+        .slice(0, 2) || 'ST';
 
     const creator = isSessionCreator(meeting, user, userName);
     const userRole = creator
       ? 'teacher'
       : user
-      ? user.role === 'admin'
-        ? 'observer'
-        : user.role
-      : guestRole || body.role || 'student';
+        ? user.role === 'admin'
+          ? 'observer'
+          : user.role
+        : 'student';
 
     if (action === 'pin-for-everyone') {
       if (!creator) {
@@ -224,8 +208,22 @@ export async function POST(request, { params }) {
     }
 
     const clientPeerId = body.peerId || userId;
+    const actor = {
+      tab: body.attendanceTab,
+      key: user ? 'id:' + userId : 'guest:' + String(clientPeerId),
+      userId: user?._id, name: userName, initials: userInitials, role: userRole,
+      studentId: user?.role === 'student' && !creator ? user._id : undefined,
+      rollNumber: user?.rollNumber,
+    };
+    if (['join', 'leave', 'heartbeat'].includes(action) &&
+        (typeof actor.tab !== 'string' || !/^[0-9-]{7,64}$/.test(actor.tab))) {
+      return NextResponse.json({ error: 'Reload classroom' }, { status: 400 });
+    }
 
     // ── ACTION: REQUEST JOIN (Knock / Enter Waiting Room) ──
+    if (user?.role==='admin' && ['request-join','check-admission'].includes(action)) {
+      return NextResponse.json({success:true,status:'admitted',isCreator:false});
+    }
     if (action === 'request-join') {
       if (creator) {
         return NextResponse.json({ success: true, status: 'admitted', isCreator: true });
@@ -239,22 +237,16 @@ export async function POST(request, { params }) {
 
       if (existingWIdx > -1) {
         const item = meeting.waitingRoom[existingWIdx];
-        item.lastSeen = new Date();
-        item.peerId = clientPeerId;
-        if (item.status === 'admitted') {
-          await meeting.save();
-          return NextResponse.json({ success: true, status: 'admitted' });
+        const refreshed = await Meeting.findOneAndUpdate(
+          { _id: meeting._id, active: true, 'waitingRoom._id': item._id },
+          { $set: { 'waitingRoom.$.lastSeen': new Date(), 'waitingRoom.$.peerId': clientPeerId } },
+          { returnDocument: 'after', projection: { waitingRoom: { $elemMatch: { _id: item._id } } } }
+        ).lean();
+        const status = refreshed?.waitingRoom?.[0]?.status ?? 'not-requested';
+        if (status === 'denied') {
+          return NextResponse.json({ success: false, status, error: 'Host declined your request to join this session.' });
         }
-        if (item.status === 'denied') {
-          await meeting.save();
-          return NextResponse.json({
-            success: false,
-            status: 'denied',
-            error: 'Host declined your request to join this session.',
-          });
-        }
-        await meeting.save();
-        return NextResponse.json({ success: true, status: 'waiting' });
+        return NextResponse.json({ success: true, status });
       }
 
       meeting.waitingRoom.push({
@@ -288,7 +280,7 @@ export async function POST(request, { params }) {
           timestamp: Date.now() + 10,
           createdAt: new Date(),
         });
-      } catch (sigErr) {}
+      } catch (sigErr) { }
 
       return NextResponse.json({ success: true, status: 'waiting' });
     }
@@ -308,14 +300,18 @@ export async function POST(request, { params }) {
         return NextResponse.json({ success: true, status: 'not-requested' });
       }
 
-      item.lastSeen = new Date();
-      await meeting.save();
-      return NextResponse.json({ success: true, status: item.status });
+      const refreshed = await Meeting.findOneAndUpdate(
+        { _id: meeting._id, active: true, 'waitingRoom._id': item._id },
+        { $set: { 'waitingRoom.$.lastSeen': new Date() } },
+        { returnDocument: 'after', projection: { waitingRoom: { $elemMatch: { _id: item._id } } } }
+      ).lean();
+      const status = refreshed?.waitingRoom?.[0]?.status ?? 'not-requested';
+      return NextResponse.json({ success: true, status });
     }
 
     // ── ACTION: ADMIT PARTICIPANT(S) (Host Only) ──
     if (action === 'admit') {
-      if (!creator && user?.role !== 'admin') {
+      if (!creator) {
         return NextResponse.json(
           { error: 'Forbidden. Only the host can admit participants.' },
           { status: 403 }
@@ -357,7 +353,7 @@ export async function POST(request, { params }) {
             createdAt: new Date(),
           });
         }
-      } catch (e) {}
+      } catch (e) { }
 
       return NextResponse.json({
         success: true,
@@ -367,7 +363,7 @@ export async function POST(request, { params }) {
 
     // ── ACTION: DENY PARTICIPANT (Host Only) ──
     if (action === 'deny') {
-      if (!creator && user?.role !== 'admin') {
+      if (!creator) {
         return NextResponse.json(
           { error: 'Forbidden. Only the host can deny participants.' },
           { status: 403 }
@@ -398,7 +394,7 @@ export async function POST(request, { params }) {
             createdAt: new Date(),
           });
         }
-      } catch (e) {}
+      } catch (e) { }
 
       return NextResponse.json({
         success: true,
@@ -420,7 +416,7 @@ export async function POST(request, { params }) {
     // ── ACTION: JOIN ──
     if (action === 'join') {
       // Security Enforcement: Non-hosts must be admitted by the host
-      if (!creator) {
+      if (!creator && user?.role!=='admin') {
         const isAdmitted = (meeting.waitingRoom || []).some(
           (w) =>
             (w.peerId === clientPeerId || (user && w.userId && String(w.userId) === String(user._id))) &&
@@ -439,70 +435,69 @@ export async function POST(request, { params }) {
         }
       }
 
-      const pIdx = meeting.participants.findIndex((p) =>
-        user && p.userId ? p.userId.toString() === userId : p.name === userName
-      );
-
-      if (pIdx > -1) {
-        meeting.participants[pIdx].lastSeen = new Date();
-        meeting.participants[pIdx].role = userRole;
-      } else {
-        meeting.participants.push({
-          userId: user ? user._id : undefined,
-          name: userName,
-          initials: userInitials,
-          role: userRole,
-          lastSeen: new Date(),
-          score: 80,
-          handRaised: false,
-          camOff: false,
-          muted: false,
+      const joined = await changePresence(meeting._id, actor, 'join');
+      if (!joined) return NextResponse.json({ error: 'Class ended' }, { status: 410 });
+      if (joined.first && user) {
+        await AuditLog.create({
+          action: 'CLASSROOM_JOINED',
+          details: (userRole==='observer'?'Admin observer ':'') + userName + ' joined live classroom ' + uppercaseCode,
+          performedBy: user.email,
         });
+      }
+      const current = await Meeting.findOne({ _id: meeting._id, active: true }).lean();
+      if (!current) return NextResponse.json({ error: 'Class ended' }, { status: 410 });
+      if (!creator && user?.role === 'student') {
+        await registerStudent(current, user._id).catch(error => {
+          console.error('Class registration failed:', error);
+        });
+      }
+      return NextResponse.json({ success: true, meeting: current, isCreator: creator });
+    }
 
-        if (user) {
-          await AuditLog.create({
-            action: 'CLASSROOM_JOINED',
-            details: `${creator ? 'Host' : 'Participant'} ${userName} joined live classroom ${uppercaseCode}`,
-            performedBy: user.email,
-          });
+    if (action === 'heartbeat') {
+      const changes = {};
+
+      for (const field of [
+        'handRaised',
+        'camOff',
+        'muted',
+        'isSpeaking',
+      ]) {
+        if (typeof body[field] === 'boolean') {
+          changes['participants.$[p].' + field] = body[field];
         }
       }
-      await meeting.save();
-      return NextResponse.json({ success: true, meeting, isCreator: creator });
-    }
 
-    // ── ACTION: HEARTBEAT / STATUS UPDATE ──
-    if (action === 'heartbeat') {
-      const pIdx = meeting.participants.findIndex((p) =>
-        user && p.userId ? p.userId.toString() === userId : p.name === userName
-      );
-
-      if (pIdx > -1) {
-        meeting.participants[pIdx].lastSeen = new Date();
-        if (body.score !== undefined) meeting.participants[pIdx].score = body.score;
-        if (body.handRaised !== undefined) meeting.participants[pIdx].handRaised = body.handRaised;
-        if (body.camOff !== undefined) meeting.participants[pIdx].camOff = body.camOff;
-        if (body.muted !== undefined) meeting.participants[pIdx].muted = body.muted;
-        if (body.isSpeaking !== undefined) meeting.participants[pIdx].isSpeaking = body.isSpeaking;
-      } else {
-        // Re-register participant if they were pruned after a brief network drop
-        meeting.participants.push({
-          userId: user ? user._id : undefined,
-          name: userName,
-          initials: userInitials,
-          role: userRole,
-          lastSeen: new Date(),
-          score: body.score ?? 80,
-          handRaised: Boolean(body.handRaised),
-          camOff: Boolean(body.camOff),
-          muted: Boolean(body.muted),
-        });
+      if (
+        Number.isFinite(body.score) &&
+        body.score >= 0 &&
+        body.score <= 100
+      ) {
+        changes['participants.$[p].score'] = body.score;
       }
-      await meeting.save();
-      return NextResponse.json({ success: true });
+
+      const result = await changePresence(meeting._id, actor, 'heartbeat', changes);
+      if (!result) {
+        return NextResponse.json(
+          { error: 'Rejoin required' },
+          { status: 409 }
+        );
+      }
+
+      let classResult = null;
+      try {
+        if (creator && user && String(user._id) === String(meeting.teacherId)) {
+          classResult = await hostSummary(meeting);
+        } else if (user?.role === 'student' && !creator && meeting.startedAt) {
+          await registerStudent(meeting, user._id);
+        }
+      } catch (error) {
+        console.error('Class activity sync failed:', error);
+      }
+      return NextResponse.json({ success: true, classResult });
     }
 
-    // ── ACTION: SEND CHAT ──
+    // ACTION: SEND CHAT
     if (action === 'chat') {
       const { msg, clientMsgId } = body;
       if (!msg || !msg.trim()) {
@@ -547,7 +542,7 @@ export async function POST(request, { params }) {
 
     // ── ACTION: MARK TOPIC ──
     if (action === 'marker') {
-      if (!creator && user?.role !== 'admin') {
+      if (!creator) {
         return NextResponse.json(
           { error: 'Forbidden. Only the session host can mark classroom topics.' },
           { status: 403 }
@@ -561,7 +556,7 @@ export async function POST(request, { params }) {
       meeting.topicMarkers.push({
         label,
         time,
-        cfi: cfi || meeting.cfi,
+        cfi: cfi ?? meeting.cfi,
       });
 
       await meeting.save();
@@ -570,12 +565,8 @@ export async function POST(request, { params }) {
 
     // ── ACTION: LEAVE (Never ends the session — safe for page reloads & free join/leave) ──
     if (action === 'leave') {
-      meeting.participants = meeting.participants.filter((p) => {
-        const matchId = user && p.userId && p.userId.toString() === userId;
-        const matchName = !user && p.name === userName;
-        return !matchId && !matchName;
-      });
-      await meeting.save();
+      const left = await changePresence(meeting._id, actor, 'leave');
+      if (!left || left.connected) return NextResponse.json({ success: true });
 
       try {
         await Signal.create({
@@ -588,7 +579,7 @@ export async function POST(request, { params }) {
           timestamp: Date.now() + 10,
           createdAt: new Date(),
         });
-      } catch (sigErr) {}
+      } catch (sigErr) { }
 
       return NextResponse.json({ success: true, message: 'Participant left call' });
     }
@@ -602,9 +593,10 @@ export async function POST(request, { params }) {
         );
       }
 
-      meeting.active = false;
-      meeting.participants = [];
-      await meeting.save();
+      const closed = await closeHostedMeeting(meeting._id);
+      if (!closed) {
+        return NextResponse.json({ success: true, message: 'Meeting already ended' });
+      }
 
       try {
         await Signal.create({
@@ -617,7 +609,7 @@ export async function POST(request, { params }) {
           timestamp: Date.now() + 10,
           createdAt: new Date(),
         });
-      } catch (sigErr) {}
+      } catch (sigErr) { }
 
       if (user) {
         await AuditLog.create({

@@ -3,16 +3,21 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
-    "dev": "next dev --webpack",
+    "dev": "node --import ./scripts/insighted-boot.mjs ./node_modules/next/dist/bin/next dev --webpack",
     "build": "next build",
-    "start": "next start",
-    "lint": "eslint"
+    "start": "node scripts/start-coach.mjs",
+    "lint": "eslint",
+    "setup:wasm": "node scripts/copy-wasm-assets.mjs",
+    "postinstall": "node scripts/copy-wasm-assets.mjs"
   },
   "dependencies": {
+    "@mediapipe/tasks-vision": "^1.5.0",
+    "@techstark/opencv-js": "^5.0.0-release.1",
     "bcryptjs": "^3.0.3",
     "mongoose": "^9.6.2",
     "next": "16.2.6",
     "nodemailer": "^8.0.9",
+    "onnxruntime-web": "^1.31.1",
     "react": "19.2.4",
     "react-dom": "19.2.4"
   },

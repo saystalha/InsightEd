@@ -203,11 +203,103 @@ const MeetingSchema = new mongoose.Schema(
       default: 40,
     },
     active: {
-      // Set to false only when the creator explicitly ends the session
+      // Set to false at manual or automatic close
       type: Boolean,
       default: true,
     },
+// ── Session lifecycle ───────────────────────────────
 
+startedAt: {
+  type: Date,
+  default: null,
+},
+
+endedAt: {
+  type: Date,
+  default: null,
+},
+
+emptySince: {
+  type: Date,
+  default: null,
+},
+
+endReason: {
+  type: String,
+  enum: ['host-ended', 'all-participants-left'],
+  default: null,
+},
+
+// ── Permanent student attendance history ────────────
+
+    presenceRevision: { type: Number, default: 0 },
+    lastPresenceAt: { type: Date, default: null },
+    presence: {
+      select: false,
+      default: [],
+      type: [{
+        _id: false, key: String, tab: String, studentId: mongoose.Schema.Types.ObjectId,
+        role: String, name: String, rollNumber: String,
+        joinedAt: Date, lastSeen: Date, leftAt: Date,
+      }],
+    },
+    attendanceResults: {
+      select: false,
+      default: [],
+      type: [{
+        _id: false, studentId: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+        name: String, rollNumber: String, connectedMs: Number, durationMs: Number,
+        percentage: Number, status: { type: String, enum: ['present', 'absent'] },
+      }],
+    },
+    studentAttendance: { select: false, type: [
+  {
+    studentId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      required: true,
+    },
+    joinedAt: {
+      type: Date,
+      required: true,
+    },
+    leftAt: {
+      type: Date,
+      default: null,
+    },
+  },
+ ] },
+
+// Final classroom activity summary
+
+activitySummary: {
+  intervalsRecorded: {
+    type: Number,
+    default: 0,
+  },
+  activeReports: {
+    type: Number,
+    default: 0,
+  },
+  notActiveReports: {
+    type: Number,
+    default: 0,
+  },
+  undeterminedReports: {
+    type: Number,
+    default: 0,
+  },
+  overallActivityPercentage: {
+    type: Number,
+    min: 0,
+    max: 100,
+    default: null,
+  },
+  generatedAt: {
+    type: Date,
+    default: null,
+  },
+},
     // ── Embedded arrays ──────────────────────────────────────────────────
     participants: [ParticipantSchema],
     waitingRoom: [WaitingParticipantSchema],
@@ -241,10 +333,12 @@ const MeetingSchema = new mongoose.Schema(
   }
 );
 
+MeetingSchema.index({ active: 1, lastPresenceAt: 1 });
+
 if (
   mongoose.models.Meeting &&
   (!mongoose.models.Meeting.schema.path('waitingRoom') ||
-    !mongoose.models.Meeting.schema.path('globalPin'))
+    !mongoose.models.Meeting.schema.path('presence') || !mongoose.models.Meeting.schema.path('globalPin'))
 ) {
   delete mongoose.models.Meeting;
 }

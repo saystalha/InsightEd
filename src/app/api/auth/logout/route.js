@@ -14,6 +14,7 @@ export async function POST() {
 
     // Delete the HttpOnly session cookie (prevents further API access)
     cookieStore.delete('insighted_session');
+    cookieStore.delete('insighted_run');
 
     // Delete the client-readable metadata cookie (clears cached user info in the browser)
     cookieStore.delete('insighted_user');

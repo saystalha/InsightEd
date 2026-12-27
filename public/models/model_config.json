@@ -1,0 +1,12 @@
+{
+    "model_name": "Random Forest",
+    "task": "Alert vs Drowsy Classification",
+    "classes": {
+        "0": "Alert",
+        "1": "Drowsy"
+    },
+    "n_estimators": 300,
+    "max_depth": null,
+    "number_of_features": 28,
+    "threshold": 0.5
+}

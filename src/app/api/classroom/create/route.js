@@ -41,9 +41,9 @@ export async function POST(request) {
       );
     }
 
-    if (user.role !== 'teacher' && user.role !== 'admin') {
+    if (user.role !== 'teacher') {
       return NextResponse.json(
-        { error: 'Only teachers and administrators can start a classroom session' },
+        { error: 'Only teachers can start a classroom session' },
         { status: 403 }
       );
     }
@@ -84,7 +84,7 @@ export async function POST(request) {
 
     await AuditLog.create({
       action: 'CLASSROOM_CREATED',
-      details: `${user.role === 'admin' ? 'Admin' : 'Teacher'} ${teacherName} (${user.email}) started live classroom "${title.trim()}" with join code ${meeting.code}`,
+      details: `Teacher ${teacherName} (${user.email}) started live classroom "${title.trim()}" with join code ${meeting.code}`,
       performedBy: user.email,
     });
 

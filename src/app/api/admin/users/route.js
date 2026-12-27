@@ -26,7 +26,7 @@ export async function GET() {
 
     // Fetch all users, omit passwords, populate teacher reference, sort by creation date
     const users = await User.find({})
-      .select('-password')
+      .select('-password -resetPasswordToken -resetPasswordExpires')
       .populate('teacher', 'firstName lastName email')
       .sort({ createdAt: -1 });
 

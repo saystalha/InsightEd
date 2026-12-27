@@ -207,8 +207,6 @@ export default function LoginPage() {
   }, [handleGoogleCredentialResponse]);
 
   useEffect(() => {
-    if (initGoogleSignIn()) return;
-
     let attempts = 0;
     const interval = setInterval(() => {
       attempts += 1;
@@ -374,7 +372,7 @@ export default function LoginPage() {
                   className="w-4 h-4 rounded cursor-pointer accent-copper"
                   style={{ accentColor: '#3B82F6' }}
                 />
-                <span className="text-[0.81rem] text-mist">Keep me signed in</span>
+                <span className="text-[0.81rem] text-mist">Remember me until server restart</span>
               </label>
 
               {/* Submit button */}
@@ -475,7 +473,7 @@ export default function LoginPage() {
 
       <Script
         src="https://accounts.google.com/gsi/client"
-        onLoad={initGoogleSignIn}
+        onReady={initGoogleSignIn}
         strategy="afterInteractive"
       />
     </>

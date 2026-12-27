@@ -78,6 +78,11 @@ export async function PUT(request, { params }) {
           { status: 400 }
         );
       }
+      if(role!==userToUpdate.role){
+        const assigned=await User.db.collection('subjectEnrollments').findOne({$or:[{teacherId:userToUpdate._id},{studentId:userToUpdate._id}]});
+        if(assigned||userToUpdate.teacher||await User.exists({teacher:userToUpdate._id}))
+          return NextResponse.json({error:'Unlink enrollments before changing this role.'},{status:409});
+      }
       userToUpdate.role = role;
     }
 
@@ -122,6 +127,12 @@ export async function PUT(request, { params }) {
       userToUpdate.password = await bcrypt.hash(password, salt);
     }
 
+    if(userToUpdate.role==='teacher' && subjects!==undefined){
+      const extra=await User.db.collection('subjectEnrollments').distinct('subject',{teacherId:userToUpdate._id});
+      const primary=await User.distinct('mappedSubject',{teacher:userToUpdate._id});
+      if([...extra,...primary].some(s=>s&&!userToUpdate.subjects.includes(s)))
+        return NextResponse.json({error:'Unlink students before removing a subject.'},{status:409});
+    }
     await userToUpdate.save();
 
     // Write an audit log entry for this update
@@ -208,6 +219,7 @@ export async function DELETE(request, { params }) {
     }
 
     // Delete the user document
+    await User.db.collection('subjectEnrollments').deleteMany({$or:[{teacherId:userToDelete._id},{studentId:userToDelete._id}]});
     await User.findByIdAndDelete(id);
 
     // Write audit log

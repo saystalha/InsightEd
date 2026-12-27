@@ -29,7 +29,7 @@ export async function POST(request, { params }) {
 
     await connectDB();
 
-    if (type === 'pin-state') {
+    if (['pin-state','camera-request','session-ended','admit','deny'].includes(type)) {
       const cookieStore = await cookies();
       const sessionCookie = cookieStore.get('insighted_session');
       const [user, meeting] = await Promise.all([
@@ -37,14 +37,14 @@ export async function POST(request, { params }) {
         Meeting.findOne({ code: uppercaseCode, active: true }).select('teacherId teacherName'),
       ]);
       const isCreator =
-        user &&
+        user?.role==='teacher' &&
         (meeting?.teacherId
           ? String(meeting.teacherId) === String(user._id)
           : meeting?.teacherName === `${user.firstName} ${user.lastName}` &&
-            (user.role === 'teacher' || user.role === 'admin'));
+            user.role==='teacher');
 
       if (!isCreator || String(from) !== String(user._id)) {
-        return Response.json({ error: 'Only the meeting host can change the shared pin.' }, { status: 403 });
+        return Response.json({ error: 'Only the meeting host can perform this action.' }, { status: 403 });
       }
     }
 

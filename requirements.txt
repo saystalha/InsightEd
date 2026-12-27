@@ -1,0 +1,5 @@
+# InsightEd voice coach runtime
+fastapi==0.168.5
+uvicorn==0.58.0
+python-dotenv==1.2.5
+faster-whisper==1.2.1

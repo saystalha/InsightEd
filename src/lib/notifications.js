@@ -72,6 +72,7 @@ export function buildNotificationItems({
   user = null,
   activeMeetings = [],
   pastMeetings = [],
+  studentCourses = null,
   auditLogs = [],
 }) {
   const items = [];
@@ -84,6 +85,17 @@ export function buildNotificationItems({
   // ─────────────────────────────────────────────
   // 1. STUDENT NOTIFICATIONS
   // ─────────────────────────────────────────────
+  if(role==='student' && Array.isArray(studentCourses)){
+    for(const m of activeMeetings){
+      items.push({id:'student-live-'+m._id,category:'Live Class',tone:'info',title:m.title+' is live',
+        description:m.teacherName+' · '+m.code,time:'Live now',href:'/dashboard/classroom/'+m.code+'?role=student',actionLabel:'Join class'});
+    }
+    for(const c of studentCourses){
+      items.push({id:'student-course-'+c.id,category:'Academic Link',tone:'success',title:c.subject||'Teacher assigned',
+        description:c.teacher,time:'Enrolled',targetTab:'nav-subjects',actionLabel:'View subjects'});
+    }
+    return items;
+  }
   if (role === 'student') {
     const isMyTeacherMeeting = (m) => {
       if (!assignedTeacher) return false;
@@ -205,7 +217,7 @@ export function buildNotificationItems({
     // (b) Student roster updates (enrolled students)
     const myStudents = user?.students || [];
     if (myStudents.length > 0) {
-      myStudents.slice(0, 4).forEach((st) => {
+      myStudents.forEach((st) => {
         items.push({
           id: `teacher-student-${st._id || st.email}`,
           category: 'Enrollment',
@@ -222,8 +234,7 @@ export function buildNotificationItems({
     // (c) Concluded session summaries (from past meetings)
     const myPastSessions = (pastMeetings || [])
       .filter(isThisTeacherMeeting)
-      .filter((m) => !m.active)
-      .slice(0, 2);
+      .filter((m) => !m.active);
 
     myPastSessions.forEach((m) => {
       items.push({
@@ -231,7 +242,10 @@ export function buildNotificationItems({
         category: 'Session Concluded',
         tone: 'default',
         title: `Concluded: ${m.title}`,
-        description: `Session ended. ${m.participants?.length || 0} participants were recorded.`,
+        meetingId: m._id,
+        description: m.joined > 0
+          ? m.joined + (m.joined === 1 ? ' student joined.' : ' students joined.')
+          : 'Session ended. No saved attendance records.',
         time: m.createdAt
           ? new Date(m.createdAt).toLocaleDateString()
           : 'Recent',

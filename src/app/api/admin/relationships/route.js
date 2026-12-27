@@ -1,213 +1,100 @@
-import { NextResponse } from 'next/server';
-import connectDB from '@/lib/db';
+import {checkAdminAuth} from '@/lib/authHelper';
+import Meeting from '@/models/Meeting';
 import User from '@/models/User';
 import AuditLog from '@/models/AuditLog';
-import { checkAdminAuth } from '@/lib/authHelper';
+import bcrypt from 'bcryptjs';
+import {randomBytes} from 'node:crypto';
+import {merge,plan,key} from '@/components/adminHub/roster.mjs';
 
-/**
- * GET /api/admin/relationships
- *
- * Returns all student-teacher relationships: students who have an assigned teacher.
- * Populates the teacher's name, email, and department for each student record.
- *
- * Admin access only.
- */
-export async function GET() {
-  try {
-    const auth = await checkAdminAuth();
-    if (!auth.authorized) {
-      return NextResponse.json({ error: auth.error }, { status: auth.status });
-    }
-
-    await connectDB();
-
-    // Find all students with a teacher assigned ($ne null filters out unmapped students)
-    const students = await User.find({ role: 'student', teacher: { $ne: null } })
-      .select('firstName lastName email rollNumber degreeBatch teacher mappedSubject')
-      .populate('teacher', 'firstName lastName email department');
-
-    return NextResponse.json({ success: true, relationships: students });
-  } catch (error) {
-    console.error('GET relationships error:', error);
-    return NextResponse.json(
-      { error: 'Internal Server Error' },
-      { status: 500 }
-    );
+const reply=(body,status=200)=>Response.json(body,{status,headers:{'Cache-Control':'private, no-store'}});
+const collection=()=>User.db.collection('subjectEnrollments');
+async function read(session=null){
+  const users=await User.find({}).select('firstName lastName role email subjects department teacher mappedSubject degreeBatch rollNumber').sort({createdAt:-1}).session(session).lean();
+  const extra=await collection().find({},{session}).toArray();
+  return {users,relationships:merge(users,extra)};
+}
+async function run(fn){
+  try{
+    const auth=await checkAdminAuth();
+    if(!auth.authorized)return reply({error:auth.error},auth.status);
+    return await fn(auth.currentUser.email);
+  }catch(e){
+    console.error('Roster operation failed',e.name,e.code);
+    return reply({error:'Could not complete the request. Refresh the roster before retrying.'},500);
   }
 }
-
-/**
- * POST /api/admin/relationships
- *
- * Creates or updates a student-teacher mapping.
- *
- * Flow:
- *  1. Validates the student, teacher, and subject exist
- *  2. Verifies the teacher teaches the given subject
- *  3. If the student was previously mapped to a different teacher, removes
- *     the student from the old teacher's `students` array
- *  4. Updates the student document with the new teacher + subject
- *  5. Adds the student to the new teacher's `students` array (using $addToSet
- *     to prevent duplicates — ObjectId .includes() does not work for comparison)
- *  6. Writes an audit log entry
- *
- * Admin access only.
- */
-export async function POST(request) {
-  try {
-    const auth = await checkAdminAuth();
-    if (!auth.authorized) {
-      return NextResponse.json({ error: auth.error }, { status: auth.status });
-    }
-
-    await connectDB();
-
-    const body = await request.json();
-    const { studentId, teacherId, subject } = body;
-
-    if (!studentId || !teacherId || !subject) {
-      return NextResponse.json(
-        { error: 'Student ID, Teacher ID, and Subject are all required' },
-        { status: 400 }
-      );
-    }
-
-    // Validate student exists
-    const student = await User.findById(studentId);
-    if (!student || student.role !== 'student') {
-      return NextResponse.json({ error: 'Student not found' }, { status: 404 });
-    }
-
-    // Validate teacher exists
-    const teacher = await User.findById(teacherId);
-    if (!teacher || teacher.role !== 'teacher') {
-      return NextResponse.json({ error: 'Teacher not found' }, { status: 404 });
-    }
-
-    // Validate the teacher teaches this subject
-    const subjectNormalized = subject.trim();
-    if (!teacher.subjects.includes(subjectNormalized)) {
-      return NextResponse.json(
-        { error: `The selected teacher does not teach the course: ${subjectNormalized}` },
-        { status: 400 }
-      );
-    }
-
-    // If the student is currently mapped to a different teacher, remove the
-    // student from that teacher's `students` array before reassigning
-    if (student.teacher && student.teacher.toString() !== teacherId) {
-      await User.updateOne(
-        { _id: student.teacher },
-        { $pull: { students: student._id } }
-      );
-    }
-
-    // Update the student with the new mapping
-    student.teacher = teacher._id;
-    student.mappedSubject = subjectNormalized;
-    await student.save();
-
-    // Add the student to the new teacher's `students` array.
-    // $addToSet is used instead of .includes() because ObjectId objects
-    // are reference types — .includes() always returns false even when
-    // the same ID exists in the array. $addToSet compares by value in MongoDB.
-    await User.updateOne(
-      { _id: teacher._id },
-      { $addToSet: { students: student._id } }
-    );
-
-    // Audit log
-    const details = `Mapped student ${student.firstName} ${student.lastName} (${student.rollNumber || student.email}) to teacher ${teacher.firstName} ${teacher.lastName} for subject "${subjectNormalized}"`;
-    await AuditLog.create({
-      action: 'RELATIONSHIP_MAPPED',
-      details,
-      performedBy: auth.currentUser.email,
+export async function GET(request){
+  if(request?.url&&new URL(request.url).searchParams.get('live')==='1'){
+    return run(async()=>{
+      const cutoff=new Date(Date.now()-60000);
+      const meetings=await Meeting.find({active:true,$or:[{lastPresenceAt:{$gt:cutoff}},
+        {createdAt:{$gt:cutoff}},{participants:{$elemMatch:{role:'teacher',lastSeen:{$gt:cutoff}}}}]})
+        .select('title description code teacherName participants.role participants.lastSeen').sort({createdAt:-1}).lean();
+      const now=Date.now();
+      return reply({meetings:meetings.map(m=>({...m,participants:(m.participants||[]).filter(p=>now-new Date(p.lastSeen).getTime()<25000)}))});
     });
-
-    return NextResponse.json({ success: true, message: 'Relationship mapped successfully' });
-  } catch (error) {
-    console.error('POST relationship error:', error);
-    return NextResponse.json(
-      { error: 'Internal Server Error' },
-      { status: 500 }
-    );
   }
+  return run(async()=>reply(await read()));
 }
-
-/**
- * DELETE /api/admin/relationships?studentId=<id>
- *
- * Removes the student-teacher mapping for a given student.
- * Clears `teacher` and `mappedSubject` from the student document,
- * and removes the student from the teacher's `students` array.
- *
- * Admin access only.
- */
-export async function DELETE(request) {
-  try {
-    const auth = await checkAdminAuth();
-    if (!auth.authorized) {
-      return NextResponse.json({ error: auth.error }, { status: auth.status });
-    }
-
-    await connectDB();
-
-    const { searchParams } = new URL(request.url);
-    const studentId = searchParams.get('studentId');
-
-    if (!studentId) {
-      return NextResponse.json(
-        { error: 'Student ID is required as a query parameter' },
-        { status: 400 }
-      );
-    }
-
-    const student = await User.findById(studentId);
-    if (!student || student.role !== 'student') {
-      return NextResponse.json({ error: 'Student not found' }, { status: 404 });
-    }
-
-    const formerTeacherId = student.teacher;
-    const formerSubject = student.mappedSubject;
-
-    if (!formerTeacherId) {
-      return NextResponse.json(
-        { error: 'This student is not currently mapped to any teacher' },
-        { status: 400 }
-      );
-    }
-
-    // Fetch the former teacher for the audit log entry
-    const teacherObj = await User.findById(formerTeacherId);
-
-    // Clear mapping fields on the student
-    student.teacher = undefined;
-    student.mappedSubject = undefined;
-    await student.save();
-
-    // Remove the student ID from the teacher's students array
-    await User.updateOne(
-      { _id: formerTeacherId },
-      { $pull: { students: student._id } }
-    );
-
-    // Audit log
-    const teacherName = teacherObj
-      ? `${teacherObj.firstName} ${teacherObj.lastName}`
-      : 'Unknown (deleted)';
-    const details = `Unmapped student ${student.firstName} ${student.lastName} from teacher ${teacherName} (was teaching "${formerSubject}")`;
-    await AuditLog.create({
-      action: 'RELATIONSHIP_UNMAPPED',
-      details,
-      performedBy: auth.currentUser.email,
+export async function POST(request){
+  return run(async actor=>{
+    const body=await request.json();
+    if(!body||!Array.isArray(body.rows)||!body.rows.length||body.rows.length>500)return reply({error:'Expected 1–500 rows.'},400);
+    const {users,relationships}=await read();
+    const preview=plan(body.rows,users,relationships);
+    if(body.apply!==true)return reply({preview});
+    if(preview.some(r=>r.error)||JSON.stringify(preview)!==JSON.stringify(body.preview))return reply({error:'Check the file or refresh your preview.'},409);
+    const pending=preview.filter(r=>!r.skip);
+    const newEmails=[...new Set(pending.filter(r=>r.create).map(r=>r.studentEmail))];
+    if(newEmails.length&&body.allowCreate!==true)return reply({error:'Confirm new accounts first.'},400);
+    const hashes=new Map();
+    for(const email of newEmails)hashes.set(email,await bcrypt.hash(randomBytes(32).toString('hex'),10));
+    await User.db.transaction(async session=>{
+      const current=await read(session);
+      const verified=plan(body.rows,current.users,current.relationships);
+      if(JSON.stringify(verified)!==JSON.stringify(preview))throw Error('Roster changed');
+      const accounts=new Map(),audit=[],docs=[],teachers=new Map(),students=new Map();
+      for(const r of verified){
+        if(r.skip)continue;
+        const {teacherId,subject,studentEmail:email,firstName,lastName,degreeBatch,rollNumber}=r;
+        if(r.create&&!accounts.has(email)){
+          accounts.set(email,new User({firstName,lastName,email,role:'student',rollNumber,degreeBatch,password:hashes.get(email)}));
+          audit.push({action:'USER_PROVISIONED',performedBy:actor,details:'Registered student '+email+' via roster import'});
+        }
+        const studentId=r.studentId||accounts.get(email)._id;
+        teachers.set(String(teacherId),teacherId);
+        if(!r.create)students.set(String(studentId),studentId);
+        docs.push({_id:teacherId+':'+studentId+':'+key(subject),teacherId,studentId,subject,createdAt:new Date()});
+        audit.push({action:'RELATIONSHIP_MAPPED',performedBy:actor,details:email+' enrolled in '+subject+' with '+r.teacherEmail});
+      }
+      for(const [role,ids] of [['teacher',teachers],['student',students]]){
+        if(!ids.size)continue;
+        const touched=await User.updateMany({_id:{$in:[...ids.values()]},role},{$inc:{__v:1}},{session});
+        if(touched.matchedCount!==ids.size)throw Error('Roster changed');
+      }
+      if(accounts.size)await User.insertMany([...accounts.values()],{session});
+      if(docs.length)await collection().insertMany(docs,{session});
+      if(audit.length)await AuditLog.insertMany(audit,{session});
     });
-
-    return NextResponse.json({ success: true, message: 'Relationship removed successfully' });
-  } catch (error) {
-    console.error('DELETE relationship error:', error);
-    return NextResponse.json(
-      { error: 'Internal Server Error' },
-      { status: 500 }
-    );
-  }
+    return reply({message:pending.length+' links added, '+newEmails.length+' students registered.'});
+  });
+}
+export async function DELETE(request){
+  return run(async actor=>{
+    const {id}=await request.json();
+    await User.db.transaction(async session=>{
+      const {relationships}=await read(session);
+      const l=relationships.find(x=>x.id===id);
+      if(!l)throw Error('Link missing');
+      const {teacherId,studentId,subject}=l;
+      if(l.primary){
+        await User.updateOne({_id:studentId,teacher:teacherId},{$unset:{teacher:1,mappedSubject:1}},{session});
+        await User.updateOne({_id:teacherId},{$pull:{students:studentId}},{session});
+      }
+      const extra=await collection().find({teacherId,studentId},{session}).toArray();
+      for(const e of extra)if(key(e.subject)===key(subject))await collection().deleteOne({_id:e._id},{session});
+      await AuditLog.create([{action:'RELATIONSHIP_UNMAPPED',performedBy:actor,details:l.email+' removed from '+subject+' with '+l.teacherEmail}],{session});
+    });
+    return reply({message:'Enrollment removed.'});
+  });
 }

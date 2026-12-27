@@ -1,8 +1,13 @@
 'use client';
+import LiveCoach, { CoachIdeas } from '@/components/LiveCoach';
 
+import { StudentFaceCheck, FaceNotice, facePrivacy } from '@/lib/drowsiness/StudentFaceCheck';
+
+import { useClassroomActivity } from '@/lib/drowsiness/useClassroomActivity';
 import { useState, useEffect, useRef, useMemo, useCallback, Suspense } from 'react';
 import { useSearchParams, useRouter, useParams } from 'next/navigation';
 import { useClassroomWebRTC } from '@/lib/useClassroomWebRTC';
+import dynamic from 'next/dynamic';
 import MeetingVideoTile from '@/components/MeetingVideoTile';
 import {
   getCleanVoiceConstraints,
@@ -11,6 +16,11 @@ import {
 } from '@/lib/webrtcAudio';
 
 /* ─── SVG Icon Helper ─────────────────────────── */
+const ClassroomDrowsinessMonitor = dynamic(
+  () => import('@/lib/drowsiness/ClassroomDrowsinessMonitor'),
+  { ssr: false }
+);
+
 function Icon({ d, size = 18, fill = 'none', className = '', ...rest }) {
   return (
     <svg
@@ -147,64 +157,6 @@ function ScreenShareTile({
 }
 
 /* ─── Circular Gauge (CFI) ─────────────── */
-function CircularGauge({ value = 75, size = 104 }) {
-  const r = size / 2 - 9;
-  const circ = 2 * Math.PI * r;
-  const dash = (value / 100) * circ;
-  const color = value > 65 ? '#8AB4F8' : value > 40 ? '#FBBF24' : '#F87171';
-  const label = value > 65 ? 'High Focus' : value > 40 ? 'Moderate Attention' : 'Needs Break';
-
-  return (
-    <div className="flex flex-col items-center gap-1.5">
-      <div className="relative flex items-center justify-center" style={{ width: size, height: size }}>
-        <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`}>
-          <circle cx={size / 2} cy={size / 2} r={r} fill="none" stroke="rgba(255,255,255,0.1)" strokeWidth="6" />
-          <circle
-            cx={size / 2}
-            cy={size / 2}
-            r={r}
-            fill="none"
-            stroke={color}
-            strokeWidth="6"
-            strokeDasharray={`${dash} ${circ - dash}`}
-            strokeDashoffset={circ / 4}
-            strokeLinecap="round"
-            style={{ transition: 'stroke-dasharray 0.8s ease, stroke 0.5s' }}
-          />
-        </svg>
-        <div className="absolute text-center">
-          <p className="text-lg font-bold text-white leading-none">{value}%</p>
-          <p className="text-[9px] text-white/60 font-semibold uppercase tracking-wider mt-0.5">CFI</p>
-        </div>
-      </div>
-      <p className="text-xs font-semibold" style={{ color }}>
-        {label}
-      </p>
-    </div>
-  );
-}
-
-/* ─── Metric Bar ─────────────────────── */
-function MetricBar({ label, value }) {
-  const barColor =
-    label === 'Attention' ? '#8AB4F8' : label === 'Confusion' ? '#F87171' : '#34D399';
-
-  return (
-    <div className="flex flex-col gap-1.5 w-full">
-      <div className="flex justify-between items-center text-xs">
-        <span className="text-white/75 font-medium">{label}</span>
-        <span className="font-semibold text-white">{Math.round(value * 100)}%</span>
-      </div>
-      <div className="h-1.5 rounded-full bg-white/10 overflow-hidden">
-        <div
-          className="h-full rounded-full transition-all duration-700"
-          style={{ width: `${Math.round(value * 100)}%`, backgroundColor: barColor }}
-        />
-      </div>
-    </div>
-  );
-}
-
 const formatTime = (s) =>
   `${String(Math.floor(s / 3600)).padStart(2, '0')}:${String(Math.floor((s % 3600) / 60)).padStart(
     2,
@@ -213,10 +165,12 @@ const formatTime = (s) =>
 
 /* ─── Pre-Join Lobby (Google Meet Green Room) ─── */
 function PreJoinLobby({
+  observer,
   sessionId,
   meetingMeta,
   userName,
   isCreator,
+  privateStudentCamera,
   devices,
   selectedMicId,
   setSelectedMicId,
@@ -234,8 +188,11 @@ function PreJoinLobby({
   const [camEnabled, setCamEnabled] = useState(true);
   const [audioLevel, setAudioLevel] = useState(0);
   const [mediaWarning, setMediaWarning] = useState('');
+  const [cameraConsent, setCameraConsent] = useState(!privateStudentCamera);
+  const [cameraAvailable, setCameraAvailable] = useState(false);
 
   useEffect(() => {
+    if (!cameraConsent) return;
     let active = true;
     let currentStream = null;
     let audioCtx = null;
@@ -243,13 +200,32 @@ function PreJoinLobby({
 
     async function initPreview() {
       setMediaWarning('');
+      setCameraAvailable(false);
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({
+        const constraints = {
           audio: getCleanVoiceConstraints(selectedMicId),
           video: selectedCamId
             ? { deviceId: { exact: selectedCamId }, width: { ideal: 1280 }, height: { ideal: 720 } }
             : { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: 'user' },
-        });
+        };
+        let stream;
+        if (privateStudentCamera) {
+          stream = await navigator.mediaDevices.getUserMedia({ video: constraints.video, audio: false });
+          if (!active) {
+            stream.getTracks().forEach((t) => t.stop());
+            return;
+          }
+          currentStream = stream;
+          try {
+            const audio = await navigator.mediaDevices.getUserMedia({ audio: constraints.audio, video: false });
+            if (!active) audio.getTracks().forEach((t) => t.stop());
+            else audio.getAudioTracks().forEach((t) => stream.addTrack(t));
+          } catch {
+            if (active) setMediaWarning('Microphone unavailable. You may join with private video only.');
+          }
+        } else {
+          stream = await navigator.mediaDevices.getUserMedia(constraints);
+        }
 
         if (!active) {
           stream.getTracks().forEach((t) => t.stop());
@@ -258,10 +234,19 @@ function PreJoinLobby({
 
         currentStream = stream;
         setPreviewStream(stream);
+        const cameraTrack = stream.getVideoTracks()[0];
+        setCameraAvailable(Boolean(cameraTrack && cameraTrack.readyState === 'live'));
+        if (privateStudentCamera && cameraTrack) {
+          setCamEnabled(true);
+          cameraTrack.addEventListener('ended', () => {
+            if (active) setCameraAvailable(false);
+          }, { once: true });
+        }
         if (previewVideoRef.current) {
           previewVideoRef.current.srcObject = stream;
         }
 
+        if (!stream.getAudioTracks().length) return;
         const AudioCtx = window.AudioContext || window.webkitAudioContext;
         audioCtx = new AudioCtx();
         const source = audioCtx.createMediaStreamSource(stream);
@@ -279,8 +264,14 @@ function PreJoinLobby({
         };
         updateMeter();
       } catch (err) {
-        setMediaWarning('Camera or microphone permission blocked. You can still join in listen-only mode.');
-        setCamEnabled(false);
+        if (!active) return;
+        setMediaWarning(privateStudentCamera
+          ? 'Camera permission is required. Allow the camera in browser settings and retry.'
+          : 'Camera or microphone permission blocked. You can still join in listen-only mode.');
+        if (!currentStream?.getVideoTracks().some((track) => track.readyState === 'live')) {
+          setCamEnabled(false);
+          setCameraAvailable(false);
+        }
       }
     }
 
@@ -292,7 +283,7 @@ function PreJoinLobby({
       if (audioCtx) audioCtx.close().catch(() => {});
       if (currentStream) currentStream.getTracks().forEach((t) => t.stop());
     };
-  }, [selectedMicId, selectedCamId]);
+  }, [selectedMicId, selectedCamId, cameraConsent, privateStudentCamera]);
 
   const togglePreviewMic = () => {
     const next = !micEnabled;
@@ -301,14 +292,20 @@ function PreJoinLobby({
   };
 
   const togglePreviewCam = () => {
+    if (privateStudentCamera) return;
     const next = !camEnabled;
     setCamEnabled(next);
     previewStream?.getVideoTracks().forEach((t) => (t.enabled = next));
   };
 
   const handleEnter = () => {
+    if (privateStudentCamera && (!cameraConsent || !cameraAvailable ||
+        !previewStream?.getVideoTracks().some((track) => track.readyState === 'live' && track.enabled))) {
+      setMediaWarning('Enable your private camera before requesting to join.');
+      return;
+    }
     previewStream?.getTracks().forEach((t) => t.stop());
-    onJoinCall({ initialMuted: !micEnabled, initialCamOff: !camEnabled });
+    onJoinCall({ initialMuted: !micEnabled, initialCamOff: privateStudentCamera || !camEnabled });
   };
 
   const activeParticipants = meetingMeta?.participants || [];
@@ -398,12 +395,13 @@ function PreJoinLobby({
               <button
                 type="button"
                 onClick={togglePreviewCam}
+                disabled={privateStudentCamera}
                 className={`w-12 h-12 rounded-full flex items-center justify-center transition-all shadow-lg ${
                   camEnabled
                     ? 'bg-[#3C4043]/90 hover:bg-[#4A4E52] text-white border border-white/15'
                     : 'bg-[#EA4335] hover:bg-[#D93025] text-white'
                 }`}
-                title={camEnabled ? 'Turn off camera' : 'Turn on camera'}
+                title={privateStudentCamera ? 'Private camera is required' : camEnabled ? 'Turn off camera' : 'Turn on camera'}
               >
                 <Icon
                   d={
@@ -461,6 +459,22 @@ function PreJoinLobby({
             </select>
           </div>
 
+          {privateStudentCamera && (
+            <div className="rounded-xl border border-white/15 bg-white/5 p-3 text-xs text-white/90 space-y-2">
+              <p>Your camera is required for local AI-based alertness estimation. Camera footage stays private unless you explicitly accept the host&apos;s video request. You can revoke access in your browser or leave the classroom.</p>
+              {!cameraAvailable && (
+                <button type="button"
+                  onClick={() => {
+                    if (cameraConsent) setCameraConsent(false);
+                    else setCameraConsent(true);
+                  }}
+                  className="rounded-lg bg-[#8AB4F8] px-3 py-2 font-semibold text-[#202124]">
+                  {cameraConsent ? 'Reset camera permission check' : 'Allow private camera'}
+                </button>
+              )}
+              {cameraAvailable && <p className="text-emerald-300">Private camera ready</p>}
+            </div>
+          )}
           {mediaWarning && (
             <p className="text-xs text-amber-300 bg-amber-500/10 border border-amber-500/25 px-3.5 py-2 rounded-xl">
               {mediaWarning}
@@ -477,7 +491,13 @@ function PreJoinLobby({
           <span className="px-3 py-1 rounded-full bg-[#8AB4F8]/15 border border-[#8AB4F8]/30 text-[#8AB4F8] text-xs font-semibold">
             {isCreator ? 'Host / Creator Session' : 'Live Classroom'}
           </span>
+          {isCreator && <p className="text-xs text-white/70">On localhost, teaching tips use local mic transcription while unmuted. Low focus can send brief keywords to Gemini. Avoid private details.</p>}
 
+          {privateStudentCamera && (
+            <p className="text-sm leading-5 text-white/80">
+              {facePrivacy} A face check is required before entry. If your face is missing for 60 seconds during class, you will leave automatically.
+            </p>
+          )}
           <h1 className="text-2xl sm:text-3xl font-bold text-white tracking-tight">
             {meetingMeta?.title || 'Ready to join?'}
           </h1>
@@ -503,9 +523,10 @@ function PreJoinLobby({
             <button
               type="button"
               onClick={handleEnter}
-              className="flex-1 sm:flex-initial px-8 py-3.5 rounded-full bg-[#8AB4F8] hover:bg-[#A8C7FA] text-[#202124] font-bold text-sm transition-all shadow-lg active:scale-95"
+              disabled={privateStudentCamera && !cameraAvailable}
+              className="flex-1 sm:flex-initial px-8 py-3.5 rounded-full bg-[#8AB4F8] hover:bg-[#A8C7FA] text-[#202124] font-bold text-sm transition-all shadow-lg active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed"
             >
-              {isCreator ? 'Start Classroom' : 'Ask to Join'}
+              {isCreator ? 'Start Classroom' : observer?'Join as Observer':'Ask to Join'}
             </button>
             <button
               type="button"
@@ -532,6 +553,7 @@ function ActiveClassroomStage({
   userProfile,
   meetingMeta,
   isCreator,
+  privateStudentCamera,
   initialMediaPrefs,
   devices,
   selectedMicId,
@@ -544,13 +566,7 @@ function ActiveClassroomStage({
   const router = useRouter();
 
   const [meetingTitle, setMeetingTitle] = useState(meetingMeta?.title || 'InsightEd Live Classroom');
-  const [cfi, setCfi] = useState(meetingMeta?.cfi || 75);
-  const [alertThreshold, setAlertThreshold] = useState(meetingMeta?.threshold || 40);
-  const [metrics, setMetrics] = useState({
-    attention: meetingMeta?.attention ?? 0.75,
-    confusion: meetingMeta?.confusion ?? 0.2,
-    energy: meetingMeta?.energy ?? 0.7,
-  });
+
   const [elapsed, setElapsed] = useState(0);
 
   const [sidebarTab, setSidebarTab] = useState(null); // 'chat' | 'participants' | 'analytics' | null
@@ -572,6 +588,26 @@ function ActiveClassroomStage({
   const [toasts, setToasts] = useState([]);
   const [joinRequestAlert, setJoinRequestAlert] = useState(null);
   const [breakAlert, setBreakAlert] = useState(false);
+  const [coachReply,setCoachReply]=useState(null);
+  const [classResult, setClassResult] = useState(null);
+  const cfi = classResult?.activityPercentage ?? null;
+  const lastClassIndex = useRef(-1);
+  const handleClassResult = useCallback((report) => {
+    if (!report || report.intervalIndex <= lastClassIndex.current) return;
+    lastClassIndex.current = report.intervalIndex;
+    setClassResult(report);
+    let alert = report.belowThreshold === true;
+    if (alert) {
+      try {
+        const key = 'insighted_cfi_' + sessionId + '_' + report._id;
+        if (sessionStorage.getItem(key)) alert = false;
+        else sessionStorage.setItem(key, 'seen');
+      } catch {
+        // The interval ref still suppresses repeats within this page.
+      }
+    }
+    setBreakAlert(alert);
+  }, [sessionId]);
   const [topicLabel, setTopicLabel] = useState('');
   const [topicMarkers, setTopicMarkers] = useState(meetingMeta?.topicMarkers || []);
   const [announcement, setAnnouncement] = useState('');
@@ -595,7 +631,18 @@ function ActiveClassroomStage({
   }, [joinRequestAlert]);
 
   const prevHandsRef = useRef({});
+  const faceFeed = useRef(null);
+  const setFaceFeed = useCallback(listener => {
+    faceFeed.current = listener;
+  }, []);
   const hasEndedExplicitlyRef = useRef(false);
+  const attendanceTabRef = useRef('');
+  const getAttendanceTab = useCallback(() => {
+    if (!attendanceTabRef.current) {
+      attendanceTabRef.current = Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-');
+    }
+    return attendanceTabRef.current;
+  }, []);
   const prevMicIdRef = useRef(selectedMicId);
   const prevCamIdRef = useRef(selectedCamId);
 
@@ -689,7 +736,7 @@ function ActiveClassroomStage({
       return {
         id: String(userProfile._id),
         name: `${userProfile.firstName} ${userProfile.lastName}`,
-        role: isCreator ? 'teacher' : userProfile.role || 'student',
+        role: isCreator ? 'teacher' : userProfile.role==='admin'?'observer':userProfile.role || 'student',
       };
     }
     return {
@@ -799,6 +846,12 @@ function ActiveClassroomStage({
     myName,
     myRole,
     localStream,
+    localMediaReady,
+    cameraActive,
+    cameraRequest,
+    requestCamera,
+    answerCameraRequest,
+    stopPrivateSharing,
     remoteStreams,
     peers,
     muted,
@@ -822,6 +875,9 @@ function ActiveClassroomStage({
     videoDeviceId: selectedCamId,
     initialMuted: initialMediaPrefs.initialMuted,
     initialCamOff: initialMediaPrefs.initialCamOff,
+    privateStudentCamera,
+    isHost: isCreator,
+    hostPeerId: meetingMeta?.teacherId ? String(meetingMeta.teacherId) : '',
     onChatMessage: upsertChatMessage,
     onPeerJoin,
     onKnock,
@@ -830,6 +886,8 @@ function ActiveClassroomStage({
     onMediaError: (message) => showToast(message, '⚠️'),
     onSessionEnded: () => setIsSessionEndedModalOpen(true),
   });
+
+  const canEnterClassroom = !privateStudentCamera || (localMediaReady && cameraActive);
 
   const handlePinForEveryone = useCallback(
     async (target) => {
@@ -900,9 +958,21 @@ function ActiveClassroomStage({
     };
   }, []);
 
+const [activityStartedAt, setActivityStartedAt] =
+  useState(null);
+
+const { recordPrediction } = useClassroomActivity({
+  sessionId,
+  studentId: userProfile?._id,
+  startedAt: activityStartedAt,
+  enabled:
+    !isCreator &&
+    userProfile?.role === 'student' &&
+    !isSessionEndedModalOpen,
+});
   // Join room & sync session state with MongoDB
   useEffect(() => {
-    if (!sessionId) return;
+    if (!sessionId || !canEnterClassroom) return;
     let isMounted = true;
 
     async function fetchSessionState() {
@@ -923,13 +993,17 @@ function ActiveClassroomStage({
             return;
           }
           setMeetingTitle(meeting.title || 'InsightEd Classroom');
-          setCfi(meeting.cfi || 75);
-          if (meeting.threshold) setAlertThreshold(meeting.threshold);
-          setMetrics({
-            attention: meeting.attention ?? 0.75,
-            confusion: meeting.confusion ?? 0.2,
-            energy: meeting.energy ?? 0.7,
-          });
+          if (
+            meeting.startedAt &&
+            myRole === 'student' &&
+            meeting.participants?.some(
+              (participant) =>
+                String(participant.userId) === String(myId)
+            )
+          ) {
+            setActivityStartedAt(meeting.startedAt);
+          }
+
           setGlobalPinnedTarget(meeting.globalPin || null);
           setTopicMarkers(meeting.topicMarkers || []);
 
@@ -937,9 +1011,7 @@ function ActiveClassroomStage({
             meeting.messages.forEach((m) => upsertChatMessage(m));
           }
 
-          if (meeting.cfi < (meeting.threshold || alertThreshold) && isCreator) {
-            setBreakAlert(true);
-          }
+
         } else if (data.active === false) {
           setIsSessionEndedModalOpen(true);
         }
@@ -952,6 +1024,7 @@ function ActiveClassroomStage({
       body: JSON.stringify({
         action: 'join',
         peerId: myId,
+        attendanceTab: getAttendanceTab(),
         userName: myName,
         role: myRole,
       }),
@@ -964,11 +1037,12 @@ function ActiveClassroomStage({
       isMounted = false;
       clearInterval(pollInterval);
     };
-  }, [sessionId, myId, myName, myRole, isCreator, alertThreshold, upsertChatMessage]);
+  }, [getAttendanceTab, sessionId, myId, myName, myRole, isCreator, upsertChatMessage, canEnterClassroom]);
 
   // Heartbeat loop
   useEffect(() => {
-    if (!sessionId) return;
+    if (!sessionId || !canEnterClassroom) return;
+    let watching = true;
     const hbInterval = setInterval(() => {
       fetch(`/api/classroom/${sessionId}`, {
         method: 'POST',
@@ -976,18 +1050,22 @@ function ActiveClassroomStage({
         body: JSON.stringify({
           action: 'heartbeat',
           peerId: myId,
+          attendanceTab: getAttendanceTab(),
           userName: myName,
           role: myRole,
-          camOff,
+          camOff: privateStudentCamera || camOff,
           muted,
           handRaised,
           isSpeaking,
-          score: Math.round(metrics.attention * 100),
         }),
+      }).then(async response => {
+        if (!isCreator || !response.ok) return;
+        const data = await response.json();
+        if (watching) handleClassResult(data.classResult);
       }).catch(() => {});
     }, 4500);
-    return () => clearInterval(hbInterval);
-  }, [sessionId, myId, myName, myRole, camOff, muted, handRaised, isSpeaking, metrics.attention]);
+    return () => { watching = false; clearInterval(hbInterval); };
+  }, [getAttendanceTab, sessionId, myId, myName, myRole, camOff, muted, handRaised, isSpeaking, isCreator, handleClassResult, canEnterClassroom, privateStudentCamera]);
 
   // Deduplicate peers strictly by peerId
   const peerList = useMemo(() => {
@@ -1066,6 +1144,10 @@ function ActiveClassroomStage({
 
   // Topic marker
   const handleMarkTopic = async () => {
+    if (cfi == null) {
+      showToast('Wait for a class result before marking a topic.');
+      return;
+    }
     if (!topicLabel.trim()) return;
     const label = topicLabel.trim();
     setTopicLabel('');
@@ -1129,6 +1211,7 @@ function ActiveClassroomStage({
       const payload = JSON.stringify({
         action: 'leave',
         peerId: myId,
+        attendanceTab: getAttendanceTab(),
         userName: myName,
         role: myRole,
       });
@@ -1152,10 +1235,11 @@ function ActiveClassroomStage({
       window.removeEventListener('beforeunload', handleTabClose);
       window.removeEventListener('pagehide', handleTabClose);
     };
-  }, [sessionId, myId, myName, myRole]);
+  }, [getAttendanceTab, sessionId, myId, myName, myRole]);
 
   // Leave call without ending the session
   const handleLeaveCall = async () => {
+    if (privateStudentCamera) stopPrivateSharing();
     hasEndedExplicitlyRef.current = true;
     localStream?.getTracks().forEach((t) => t.stop());
     try {
@@ -1165,6 +1249,7 @@ function ActiveClassroomStage({
         body: JSON.stringify({
           action: 'leave',
           peerId: myId,
+          attendanceTab: getAttendanceTab(),
           userName: myName,
           role: myRole,
         }),
@@ -1268,8 +1353,53 @@ function ActiveClassroomStage({
     setPinnedPeerId(null);
   };
 
+  if (!canEnterClassroom) {
+    return (
+      <div className="fixed inset-0 flex items-center justify-center bg-[#202124] text-white p-6">
+        <div className="max-w-md text-center space-y-2">
+          <h2 className="text-xl font-bold">{localMediaReady ? 'Camera required' : 'Connecting private camera'}</h2>
+          <p className="text-sm text-white/75">{localMediaReady
+            ? 'Camera access is unavailable. Please allow it in browser settings and rejoin.'
+            : 'Please allow camera access. Your camera video will not be shared without your approval.'}</p>
+          <button type="button" onClick={handleLeaveCall} className="rounded-lg bg-white/10 px-4 py-2">Return to dashboard</button>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="fixed inset-0 w-full h-[100dvh] max-h-[100dvh] flex flex-col overflow-hidden bg-[#202124] text-white font-sans select-none">
+      {privateStudentCamera && (
+        <div className="shrink-0 bg-[#263128] px-4 py-2 text-xs text-emerald-200">
+          {camOff ? 'Private camera active · Not shared' : 'Camera active · Shared with host only'}
+        </div>
+      )}
+      {/* TEMPORARY CLASSROOM AI INTEGRATION */}
+      {privateStudentCamera &&
+        cameraActive &&
+        localStream &&
+        !isSessionEndedModalOpen && (
+          <ClassroomDrowsinessMonitor
+            faceFeed={faceFeed}
+            key={localStream.getVideoTracks()[0]?.id}
+            stream={localStream}
+            onPrediction={recordPrediction}
+          />
+        )}
+
+      {privateStudentCamera && cameraRequest && (
+        <div role="dialog" aria-label="Camera sharing request" className="fixed inset-0 z-[100] flex items-center justify-center bg-black/60 p-4">
+          <div className="max-w-sm rounded-xl bg-[#303134] p-5 space-y-3">
+            <h2 className="font-semibold">Meeting host requests your video</h2>
+            <p className="text-sm text-white/75">Share your live camera with the requesting host only? You may decline and keep your camera private.</p>
+            <div className="flex gap-2">
+              <button type="button" onClick={() => answerCameraRequest(true)} className="rounded-lg bg-[#8AB4F8] text-[#202124] px-4 py-2 font-semibold">Accept</button>
+              <button type="button" onClick={() => answerCameraRequest(false)} className="rounded-lg bg-white/10 px-4 py-2">Decline</button>
+            </div>
+          </div>
+        </div>
+      )}
+      {isCreator && myRole === "teacher" && !isSessionEndedModalOpen && (<LiveCoach key={sessionId} stream={localStream} muted={muted} code={sessionId} report={classResult} alertOpen={breakAlert} setReply={setCoachReply} />)}
       {/* Hidden dedicated audio elements for crystal-clear remote voice */}
       {peerList.map((peer) =>
         remoteStreams[peer.id] ? (
@@ -1349,16 +1479,14 @@ function ActiveClassroomStage({
 
       {/* ── BREAK ALERT BANNER ────────────────── */}
       {breakAlert && (
-        <div className="flex-shrink-0 flex items-center justify-between px-4 sm:px-6 py-2.5 z-50 bg-[#1E293B] border-b border-[#8AB4F8]/30">
+        <div className="flex-shrink-0 flex flex-wrap items-center justify-between gap-2 px-4 sm:px-6 py-2.5 z-50 bg-[#1E293B] border-b border-[#8AB4F8]/30">
           <div className="flex items-center gap-2.5">
             <span className="w-2.5 h-2.5 rounded-full bg-[#8AB4F8] animate-ping" />
             <div>
               <p className="text-xs font-semibold text-white">
-                Engagement Alert: Class Focus Index dropped to {cfi}%
+                Class Focus Index is below the threshold at {cfi}%
               </p>
-              <p className="text-[11px] text-white/70 hidden sm:block">
-                A 5-minute break is recommended to restore student focus.
-              </p>
+              <CoachIdeas key={classResult?._id || classResult?.intervalIndex} eventId={classResult?._id || classResult?.intervalIndex} reply={classResult?._id && coachReply?.id===classResult._id ? coachReply : null} />
             </div>
           </div>
           <div className="flex items-center gap-2">
@@ -1433,7 +1561,7 @@ function ActiveClassroomStage({
               className="hidden md:flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-[#8AB4F8]/15 hover:bg-[#8AB4F8]/25 border border-[#8AB4F8]/30 text-xs font-semibold text-[#8AB4F8] transition-colors"
             >
               <span className="w-2 h-2 rounded-full bg-[#8AB4F8] animate-pulse" />
-              <span>CFI: {cfi}%</span>
+              <span>CFI: {cfi == null ? (classResult ? 'No data' : 'Collecting data') : cfi + '%'}</span>
             </button>
           )}
         </div>
@@ -1731,6 +1859,7 @@ function ActiveClassroomStage({
                             <span className="font-semibold text-white/90">
                               {isMe ? 'You' : m.sender}
                             </span>
+                            {m.role==='observer'&&<span className="text-xs text-blue-200">Admin observer</span>}
                             {isHost && (
                               <span className="text-[9px] font-bold uppercase text-[#8AB4F8] bg-[#8AB4F8]/15 px-1.5 py-0.5 rounded">
                                 Host
@@ -1857,11 +1986,16 @@ function ActiveClassroomStage({
                         {person.isLocal ? ' (You)' : ''}
                       </p>
                       <p className="text-[10px] text-white/55">
-                        {person.role === 'teacher' ? 'Meeting Host' : 'Student'}
+                        {person.role === 'teacher' ? 'Meeting Host' : person.role==='observer'?'Admin observer':'Student'}
                       </p>
                     </div>
                     <div className="flex items-center gap-2">
                       {person.handRaised && <span className="text-sm">✋</span>}
+                      {isCreator && !person.isLocal && person.role === 'student' && person.camOff && (
+                        <button type="button" onClick={() => requestCamera(person.id)}
+                          className="rounded-lg bg-white/10 px-2 py-1 text-[10px] font-semibold hover:bg-white/20"
+                          title="Ask student to share video">Request video</button>
+                      )}
                       <button
                         onClick={() => pinParticipantLocally(person.id)}
                         className={`p-1.5 rounded-full text-xs transition-colors ${
@@ -1927,16 +2061,16 @@ function ActiveClassroomStage({
             {sidebarTab === 'analytics' && isCreator && (
               <div className="flex-1 overflow-y-auto p-4 flex flex-col gap-4 min-h-0">
                 <div className="flex flex-col items-center border-b border-white/10 pb-4">
-                  <CircularGauge value={cfi} />
-                </div>
-
-                <div className="flex flex-col gap-3 border-b border-white/10 pb-4">
-                  <p className="text-[10px] font-bold uppercase tracking-wider text-white/50">
-                    Real-Time Class Telemetry
+                  <p className="text-xs text-white/70">Class Focus Index · last completed interval</p>
+                  <p className="text-2xl font-bold">
+                    {cfi == null ? (classResult ? 'No data' : 'Collecting data') : cfi + '%'}
                   </p>
-                  <MetricBar label="Attention" value={metrics.attention} />
-                  <MetricBar label="Confusion" value={metrics.confusion} />
-                  <MetricBar label="Energy" value={metrics.energy} />
+                  {classResult && (
+                    <p className="text-xs text-white/70">
+                      {classResult.activeStudents + classResult.notActiveStudents} of {classResult.totalStudents} students classified
+                      {' · Threshold '}{classResult.threshold}%
+                    </p>
+                  )}
                 </div>
 
                 <div className="border-b border-white/10 pb-4">
@@ -2041,7 +2175,9 @@ function ActiveClassroomStage({
                 ? 'bg-[#EA4335] hover:bg-[#D93025] text-white'
                 : 'bg-[#3C4043] hover:bg-[#4A4E52] text-white'
             }`}
-            title={camOff ? 'Turn on camera' : 'Turn off camera'}
+            title={privateStudentCamera
+              ? (camOff ? 'Private camera active; wait for a host request' : 'Stop sharing video with host')
+              : (camOff ? 'Turn on camera' : 'Turn off camera')}
           >
             <Icon
               d={
@@ -2287,6 +2423,9 @@ function ActiveClassroomStage({
       )}
 
       {/* ── SESSION ENDED MODAL ── */}
+      {privateStudentCamera && !isSessionEndedModalOpen && (
+        <FaceNotice setFeed={setFaceFeed} onExpire={handleLeaveCall} />
+      )}
       {isSessionEndedModalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm">
           <div className="rounded-2xl max-w-[380px] w-full p-6 bg-[#292A2D] border border-white/15 shadow-2xl text-center">
@@ -2474,15 +2613,17 @@ function ClassroomContent() {
     ? `${userProfile.firstName} ${userProfile.lastName}`
     : (typeof window !== 'undefined' && localStorage.getItem('userName')) || 'Participant';
 
-  const isCreator = Boolean(
+  const isCreator = userProfile?.role==='teacher' && Boolean(
     meetingMeta?.teacherId && userProfile?._id
       ? String(meetingMeta.teacherId) === String(userProfile._id)
       : meetingMeta?.teacherName
       ? meetingMeta.teacherName === resolvedName &&
-        (userProfile?.role === 'teacher' || userProfile?.role === 'admin')
+        userProfile?.role === 'teacher'
       : requestedRole === 'teacher' &&
-        (userProfile?.role === 'teacher' || userProfile?.role === 'admin')
+        userProfile?.role === 'teacher'
   );
+
+  const privateStudentCamera = !isCreator && (!userProfile || userProfile.role === 'student');
 
   // WAITING ROOM SCREEN
   if (admissionStatus === 'waiting' && !inCall) {
@@ -2570,10 +2711,12 @@ function ClassroomContent() {
   if (!inCall) {
     return (
       <PreJoinLobby
+        observer={userProfile?.role==='admin'}
         sessionId={sessionId}
         meetingMeta={meetingMeta}
         userName={resolvedName}
         isCreator={isCreator}
+        privateStudentCamera={privateStudentCamera}
         devices={devices}
         selectedMicId={selectedMicId}
         setSelectedMicId={setSelectedMicId}
@@ -2626,20 +2769,23 @@ function ClassroomContent() {
   }
 
   return (
-    <ActiveClassroomStage
-      sessionId={sessionId}
-      userProfile={userProfile}
-      meetingMeta={meetingMeta}
-      isCreator={isCreator}
-      initialMediaPrefs={initialMediaPrefs}
-      devices={devices}
-      selectedMicId={selectedMicId}
-      setSelectedMicId={setSelectedMicId}
-      selectedCamId={selectedCamId}
-      setSelectedCamId={setSelectedCamId}
-      selectedSpeakerId={selectedSpeakerId}
-      setSelectedSpeakerId={setSelectedSpeakerId}
-    />
+    <StudentFaceCheck enabled={privateStudentCamera} cameraId={selectedCamId} key={sessionId}>
+      <ActiveClassroomStage
+        sessionId={sessionId}
+        userProfile={userProfile}
+        meetingMeta={meetingMeta}
+        isCreator={isCreator}
+        privateStudentCamera={privateStudentCamera}
+        initialMediaPrefs={initialMediaPrefs}
+        devices={devices}
+        selectedMicId={selectedMicId}
+        setSelectedMicId={setSelectedMicId}
+        selectedCamId={selectedCamId}
+        setSelectedCamId={setSelectedCamId}
+        selectedSpeakerId={selectedSpeakerId}
+        setSelectedSpeakerId={setSelectedSpeakerId}
+      />
+    </StudentFaceCheck>
   );
 }
 

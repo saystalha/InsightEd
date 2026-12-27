@@ -1,0 +1,63 @@
+<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>InsightEd · Speech check</title>
+<style>body{font:16px/1.6 system-ui;background:#f1f5fb;color:#162843;margin:8vh auto;padding:16px;max-width:600px}main{padding:28px;background:white;border-radius:20px}button{background:#2054cf;color:white;padding:12px;border:0;border-radius:10px;font:inherit;cursor:pointer}button:disabled{opacity:.48}small{color:#486086}p{white-space:pre-wrap;overflow-wrap:anywhere}</style>
+<main><small>InsightEd / Local diagnostics</small><h2>Check lecture audio</h2>
+<p>Speak for 12 seconds. Check the exact keywords before sending. Avoid names or private details.</p>
+<button id="record">Record 12s</button><p id="result" dir="auto" role="status"></p>
+<button id="send" disabled>Test Gemini once</button><p id="answer" role="status"></p>
+<section id="panel" hidden style="padding:16px;background:#f3f7ff;border-radius:14px;margin-bottom:14px">
+<small id="count"></small><p aria-live="polite" id="idea"></p>
+<button type="button" id="next">Another suggestion ↻</button>
+<small style="display:block;margin-top:8px">Switching ideas uses no API calls.</small></section>
+<small>One Gemini attempt per 5 minutes, up to three per coach run. Test calls use API quota. No meeting or attendance changes.</small></main>
+<script>
+const el=id=>document.getElementById(id)
+let ticket,items=[],position=0,provider=''
+function displayIdea(){
+ el('panel').hidden=!items.length
+ el('idea').textContent=items[position]||''
+ el('count').textContent=provider+' · '+(position+1)+' of '+items.length
+ el('next').hidden=items.length<2
+}
+el('next').onclick=()=>{
+ if(!items.length)return
+ position=(position+1)%items.length
+ displayIdea()
+}
+async function post(body,extra={}){
+ const r=await fetch('/check',{method:'POST',body,headers:{'x-check':'1',...extra}})
+ const d=await r.json()
+ if(!r.ok)throw Error(d.detail||'Check the local coach.')
+ return d
+}
+el('record').onclick=async()=>{
+ el('send').disabled=el('record').disabled=true
+ items=[];position=0;displayIdea()
+ el('answer').textContent=''
+ let stream
+ try{
+ stream=await navigator.mediaDevices.getUserMedia({audio:true})
+ const rec=new MediaRecorder(stream,{audioBitsPerSecond:96000}),chunks=[]
+ rec.ondataavailable=e=>chunks.push(e.data)
+ const done=new Promise((ok,fail)=>{rec.onstop=ok;rec.onerror=()=>fail(Error('Recording failed'))})
+ rec.start();el('result').textContent='Listening…'
+ setTimeout(()=>{if(rec.state==='recording')rec.stop()},12000)
+ await done;stream.getTracks().forEach(t=>t.stop())
+ el('result').textContent='Checking with Whisper…'
+ const d=await post(new Blob(chunks,{type:rec.mimeType||'audio/webm'}))
+ ticket=d.ticket
+ el('result').textContent=(d.context?d.context.now:'No clear speech detected.')+(d.configured?'':' · Gemini key missing')
+ el('send').disabled=!(d.context&&d.configured)
+ }catch(e){el('result').textContent=e.message}finally{stream?.getTracks().forEach(t=>t.stop());el('record').disabled=false}
+}
+el('send').onclick=async()=>{
+ el('send').disabled=el('record').disabled=true
+ el('answer').textContent='Waiting for Gemini…'
+ try{
+ const d=await post(null,{'x-ticket':ticket})
+ items=d.ideas||[];position=0
+ provider=d.source==='Gemini'?'Gemini':'Local activity'
+ el('answer').textContent=d.reason||''
+ displayIdea()
+ }catch(e){el('answer').textContent=e.message}finally{el('record').disabled=false}
+}
+</script>

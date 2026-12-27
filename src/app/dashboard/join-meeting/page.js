@@ -5,22 +5,20 @@ import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import NotificationCenter from '@/components/NotificationCenter';
 
-function JoinMeetingContent() {
+function JoinMeetingFromUrl() {
+  const code = useSearchParams().get('code') || '';
+  const prefill = /^[a-z0-9]{6}$/i.test(code) ? code.toUpperCase() : '';
+  return <JoinMeetingContent key={prefill} prefill={prefill} />;
+}
+
+function JoinMeetingContent({ prefill }) {
   const router = useRouter();
-  const searchParams = useSearchParams();
-  const [digits, setDigits] = useState(['', '', '', '', '', '']);
+  const [digits, setDigits] = useState(() => prefill ? prefill.split('') : Array(6).fill(''));
   const [activeMeetings, setActiveMeetings] = useState([]);
   const [loadingMeetings, setLoadingMeetings] = useState(true);
   const [joining, setJoining] = useState(false);
   const [error, setError] = useState('');
   const inputRefs = useRef([]);
-
-  useEffect(() => {
-    const prefill = searchParams.get('code');
-    if (prefill && prefill.length === 6) {
-      setDigits(prefill.toUpperCase().split(''));
-    }
-  }, [searchParams]);
 
   useEffect(() => {
     let mounted = true;
@@ -235,7 +233,7 @@ export default function JoinMeetingPage() {
         </div>
       }
     >
-      <JoinMeetingContent />
+      <JoinMeetingFromUrl />
     </Suspense>
   );
 }

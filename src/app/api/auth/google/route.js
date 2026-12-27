@@ -1,3 +1,4 @@
+import { issue } from '@/lib/runSession.mjs';
 import { NextResponse } from 'next/server';
 import connectDB from '@/lib/db';
 import User from '@/models/User';
@@ -117,6 +118,13 @@ export async function POST(request) {
 
     // HttpOnly session cookie — the user's DB _id; never readable by JS
     cookieStore.set('insighted_session', user._id.toString(), {
+      httpOnly: true,
+      secure: isSecure,
+      path: '/',
+      maxAge: 60 * 60 * 24 * 7,
+      sameSite: 'lax',
+    });
+    cookieStore.set('insighted_run', issue(user._id.toString(), 604800), {
       httpOnly: true,
       secure: isSecure,
       path: '/',
